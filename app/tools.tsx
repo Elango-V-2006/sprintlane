@@ -5,6 +5,8 @@ import { date } from "./model";
 import { Mail, Hash, RefreshCw, Send, Download } from "lucide-react";
 type Settings = {
   configured: boolean;
+  operator: boolean;
+  sandbox: boolean;
   webhook: boolean;
   mail: boolean;
   slack: boolean;
@@ -16,6 +18,9 @@ type Settings = {
     status: string;
     result: number;
     attempts: number;
+    confirmed_at?: string;
+    own_test: boolean;
+    provider_ref?: string;
   }[];
 };
 export function Notifications({
@@ -28,7 +33,51 @@ export function Notifications({
   const [data, set] = useState<Settings>(),
     [info, message] = useState(""),
     [locked, busy] = useState(false),
-    [url, input] = useState("");
+    [server, status] = useState<{
+      hook: boolean;
+      lookup: boolean;
+      from: boolean;
+      modeMatches: boolean;
+    }>();
+  async function backend(action: string, id?: string) {
+    const {
+      data: { session },
+    } = await db.auth.getSession();
+    if (!session) throw Error("Sign in again");
+    const r = await fetch("/api/integrations", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + session.access_token,
+      },
+      body: JSON.stringify({ action, team, id }),
+    });
+    const result = await r.json();
+    if (!r.ok) throw Error(result.error);
+    return result;
+  }
+  async function call(action: string, id?: string) {
+    busy(true);
+    try {
+      const r = await backend(action, id);
+      message(
+        r.saved
+          ? "Saved in the private workspace. Run a Slack test."
+          : "Resend event: " + r.event,
+      );
+      await reload();
+    } catch (e) {
+      message(e instanceof Error ? e.message : "Connection interrupted");
+    } finally {
+      busy(false);
+    }
+  }
+  useEffect(() => {
+    if (data?.operator)
+      backend("status")
+        .then(status)
+        .catch(() => message("Server settings unavailable"));
+  }, [data?.operator, team]);
   async function reload() {
     const r = await db.rpc("delivery_settings", { t: team });
     if (r.error) message(r.error.message);
@@ -50,7 +99,6 @@ export function Notifications({
       const { error } = await db.rpc(fn, { t: team, ...args });
       if (error) message(error.message);
       else {
-        input("");
         message(success);
         await reload();
       }
@@ -67,13 +115,22 @@ export function Notifications({
       {data && (
         <>
           <p>
-            Test messages contain no task data. Email tests go only to your
-            confirmed account. Slack tests go to the connected channel.
+            Tests contain no task data. Email goes to the signed-in owner. Slack
+            goes to the connected channel. Tests work with automatic alerts off.
           </p>
+          {data.sandbox && (
+            <p className="box">
+              Resend test mode · Only the configured Resend account can receive
+              email. Other recipients are blocked. Signup and reset emails use
+              Supabase Auth.
+            </p>
+          )}
           {(["email", "slack"] as const).map((channel) => {
             const mail = channel === "email",
               ready = mail ? data.configured : data.webhook,
-              enabled = mail ? data.mail : data.slack;
+              enabled = mail ? data.mail : data.slack,
+              last = data.logs.find((l) => l.channel === channel),
+              restricted = mail && data.sandbox && !data.operator;
             return (
               <div key={channel} className="box grid gap-3">
                 <div className="line">
@@ -82,61 +139,77 @@ export function Notifications({
                   <div className="grow" />
                   {ready ? "Configured" : "Setup needed"}
                 </div>
+                <p>
+                  Last attempt ·{" "}
+                  {last
+                    ? (last.confirmed_at
+                        ? "Receipt confirmed by owner"
+                        : last.status) +
+                      " · " +
+                      new Date(last.created).toLocaleString()
+                    : "None recorded"}
+                </p>
                 {mail ? (
-                  !ready && (
-                    <p>
-                      In Supabase Vault add sprintlane_resend and
-                      sprintlane_from. Authentication emails use separate SMTP
-                      settings.
-                    </p>
-                  )
+                  <>
+                    {!ready && (
+                      <p>Configure the key and sender in Supabase Vault.</p>
+                    )}
+                    {restricted && (
+                      <p>This account is outside the test allowlist.</p>
+                    )}
+                    {server && (
+                      <p>
+                        Vercel sender mode{" "}
+                        {server.modeMatches ? "matches" : "needs review"} ·
+                        Provider lookup{" "}
+                        {server.lookup ? "configured" : "optional"}
+                      </p>
+                    )}
+                  </>
                 ) : (
                   <>
-                    <label>
-                      {ready ? "Replace webhook" : "Incoming webhook"}
-                      <input
-                        type="password"
-                        placeholder="Paste securely from Slack"
-                        autoComplete="off"
-                        value={url}
-                        onChange={(e) => input(e.target.value)}
-                      />
-                    </label>
-                    <div className="line">
+                    {ready ? (
                       <button
-                        className="outline"
                         type="button"
-                        disabled={!url.trim() || locked}
+                        className="outline"
+                        disabled={locked}
                         onClick={() =>
-                          action(
-                            "set_hook",
-                            { url: url.trim() },
-                            "Saved. Run a test to check delivery.",
-                          )
+                          confirm(
+                            "Disconnect Slack and stop automatic alerts?",
+                          ) && action("set_hook", { url: "" }, "Disconnected")
                         }
                       >
-                        Save webhook
+                        Disconnect Slack
                       </button>
-                      {ready && (
+                    ) : data.operator ? (
+                      <>
+                        <p>
+                          {server?.hook
+                            ? "Server webhook available. Connect only the intended workspace."
+                            : "Add SLACK_WEBHOOK_URL in Vercel Production, then redeploy."}
+                        </p>
                         <button
+                          className="outline"
                           type="button"
-                          disabled={locked}
-                          onClick={() =>
-                            confirm("Disconnect Slack?") &&
-                            action("set_hook", { url: "" }, "Disconnected")
-                          }
+                          disabled={!server?.hook || locked}
+                          onClick={() => call("connect")}
                         >
-                          Disconnect
+                          Save webhook from server
                         </button>
-                      )}
-                    </div>
+                      </>
+                    ) : (
+                      <p>
+                        Ask the deployment owner to configure Slack for this
+                        workspace.
+                      </p>
+                    )}
                   </>
                 )}
                 <div className="line">
                   <button
                     type="button"
                     className="outline"
-                    disabled={locked || !ready}
+                    disabled={locked || (!enabled && (!ready || restricted))}
                     onClick={() =>
                       action(
                         "preferences",
@@ -153,7 +226,7 @@ export function Notifications({
                   <button
                     className="primary"
                     type="button"
-                    disabled={!ready || locked}
+                    disabled={!ready || locked || restricted}
                     onClick={() =>
                       action(
                         "test_delivery",
@@ -191,6 +264,40 @@ export function Notifications({
                 {l.attempts} attempts
               </p>
               <time>{new Date(l.created).toLocaleString()}</time>
+              {l.provider_ref && server?.lookup && (
+                <button
+                  type="button"
+                  className="outline"
+                  disabled={locked}
+                  onClick={() => call("lookup", l.id)}
+                >
+                  Check Resend event
+                </button>
+              )}
+              {l.confirmed_at ? (
+                <p>
+                  Receipt confirmed by owner ·{" "}
+                  {new Date(l.confirmed_at).toLocaleString()}
+                </p>
+              ) : (
+                l.own_test &&
+                l.kind === "Test" &&
+                l.status === "accepted" && (
+                  <button
+                    type="button"
+                    className="outline"
+                    disabled={locked}
+                    onClick={() =>
+                      confirm(
+                        "Have you seen this specific test in the destination?",
+                      ) &&
+                      action("confirm_receipt", { k: l.id }, "Receipt recorded")
+                    }
+                  >
+                    I received this test
+                  </button>
+                )
+              )}
             </div>
           ))}
         </>

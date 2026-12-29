@@ -43,16 +43,26 @@ NEXT_PUBLIC_SITE_URL=https://sprintlane-elango.vercel.app
 
 ## Notification setup
 
-The database worker handles outbound requests. Vercel does not need a service role, webhook, SMTP password or Resend API key.
+The Supabase worker owns outbound delivery. Auth SMTP is separate. The Next.js server route can import a Slack webhook and check optional Resend provider status. No service-role key is required. Never use NEXT_PUBLIC_ for any of these four variables.
+
+| Vercel Production setting | Use |
+| --- | --- |
+| RESEND_FROM_EMAIL | Match the address in Vault. Use onboarding@resend.dev only for account testing. |
+| RESEND_TEST_EMAIL | Confirmed Resend mailbox and authorized integration operator. Match the sprintlane_test_email Vault entry. |
+| RESEND_API_KEY | Optional server-side email status lookup. The worker sends with sprintlane_resend in Vault. A sending-only key may lack read access. Prefer the Resend dashboard to granting broader privileges. |
+| SLACK_WEBHOOK_URL | Incoming webhook for one authorized channel. Store as Sensitive. Redeploy after changing production variables. |
+
+The deployment operator must sign in with the confirmed test address and own the workspace. Only the operator can import the Vercel webhook. Stored URLs never return to the client. Disconnect before replacing a connection. Scope this deployment to a single operator-controlled Slack destination. Changing a Vercel value does not change Vault or a previously saved webhook.
+
 
 | Place | Setting |
 | --- | --- |
 | [Resend Domains](https://resend.com/domains) | Verify DNS for a domain you control. A Gmail address alone cannot verify gmail.com. |
 | [Resend API Keys](https://resend.com/api-keys) | Create separate sending-only keys for transactional messages and Auth. Use the narrowest domain scope available. |
-| Supabase Vault | Create sprintlane_resend with the transactional key and sprintlane_from with the verified sender address. The onboarding@resend.dev sender only supports testing to your Resend account email. |
+| Supabase Vault | Create sprintlane_resend with the transactional key, sprintlane_from with the sender address and sprintlane_test_email with your authorized test mailbox. The onboarding@resend.dev sender only supports testing to your Resend account email. |
 | Supabase Authentication → Emails → SMTP Settings | Enable custom SMTP after verification. Use smtp.resend.com, port 465, username resend, the separate API key as password, SprintLane as sender name and the verified address. Keep email tracking off for auth links. |
 | [Slack Apps](https://api.slack.com/apps) | Create an app in your workspace, enable Incoming Webhooks and select Add New Webhook to Workspace. Choose a private test channel and authorize it. |
-| SprintLane → Team → Notifications | As owner, paste the webhook into the masked field and save it. The webhook is stored in a private database schema. Replacing it disables automatic Slack delivery until explicitly enabled again. |
+| SprintLane → Team → Notifications | As the authorized owner, choose Save webhook from server. The webhook is stored in a private database schema. Replacing it disables automatic Slack delivery until explicitly enabled again. |
 
 Never paste secrets into issues, commits, public environment variables or screenshots. Rotate exposed credentials. Adjust Auth email limits and configure provider-side abuse controls before public rollout.
 
@@ -62,7 +72,11 @@ Tests are owner-only, limited to one per minute per owner and channel, and conta
 
 Enabling alerts shares task titles, identifiers and status with the selected channel or relevant assignee. Email skips the actor. Sprint changes can email the whole team. Invitation email requires enabled email alerts at invitation time. Account confirmation can queue welcome mail when Vault is configured. Auth verification and password recovery run independently through Supabase SMTP. Workspace invitation emails use the Resend API.
 
-The private outbox worker runs every minute and sends up to 25 queued requests. It records HTTP outcomes, retries transient failures up to three total attempts and uses a stable Resend idempotency key. An unresolved Slack request can have unknown delivery status. Check the channel before sending again. Daily due alerts run at 03:30 UTC. Review cron job history for worker failures. Workspace logs exclude payloads, keys and recipient addresses. Welcome and Auth provider logs are separate.
+The private outbox worker runs every minute and sends up to 25 queued requests. It records HTTP outcomes, uses a stable Resend idempotency key and limits retries to three attempts within 23 hours. Slack retries explicit throttling only. Ambiguous Slack transport failures require inspection to prevent duplicates. An unresolved Slack request can have unknown delivery status. Check the channel before sending again. Daily due alerts run at 03:30 UTC. Review cron job history for worker failures. Workspace logs exclude payloads, keys and recipient addresses. Welcome and Auth provider logs are separate.
+
+### Authentication templates
+
+After configuring SMTP from a verified sender domain, copy [confirmation](docs/confirmation.html), [password reset](docs/recovery.html) and [Auth invitation](docs/invite.html) into the corresponding Supabase Auth templates. Use the ConfirmationURL variable unchanged. Workspace invitations use the application outbox independently. Keep the production origin and exact root redirect allowlisted without wildcards. Test with a dedicated mailbox and verify each destination before opening signup broadly.
 
 ## Verification
 
@@ -73,7 +87,7 @@ npm test
 npm run build
 ```
 
-Run supabase/test.sql on an isolated Supabase test project. It creates temporary fixtures in a transaction and rolls back. It checks role permissions, workspace isolation, comments, task revisions and retry classifications. The CI workflow uses build-only environment placeholders and does not send messages.
+Run supabase/transport_test.sql for rollback-only retry, duplicate, recipient guard and project event checks. Run supabase/test.sql on an isolated Supabase test project. It creates temporary fixtures in a transaction and rolls back. It checks role permissions, workspace isolation, comments, task revisions and retry classifications. The CI workflow uses build-only environment placeholders and does not send messages.
 
 For multi-session checks, sign in with two separate browser profiles, accept an invitation and verify changes to a sprint, task and comment. Edit the same version of a task in both windows and confirm a stale save is rejected. Check that the second user cannot access owner settings.
 
@@ -90,3 +104,7 @@ Create a project on the board, filter the workspace, and use the star to mark a 
 ## Current scope
 
 Designed for small teams. The board reads one Supabase API page per table, with client-side list pages. Reports cover loaded rows and the activity view shows the latest 60 events. The calendar groups tasks by due date. Project-specific access lists, self-service account deletion, nested comment replies, project templates and billing are outside this release. Production email and Slack delivery require real credentials and destination checks.
+
+### Deployment smoke test
+
+Before the first workspace exists, the database administrator can run `select internal.check_slack()` once from the trusted SQL editor. It requests one fixed, non-sensitive Slack message through the production server, using a single-use 90-second proof. The result is a pg_net request ID. Check only its HTTP status and returned reference, then match that reference to the actual Slack channel. The operator check is separate from team delivery history. Never log HTTP headers, webhook addresses or the private request queue.

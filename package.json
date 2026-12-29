@@ -25,6 +25,6 @@
   },
   "devDependencies": {
     "@typescript-eslint/parser": "^8.79.0",
-    "eslint": "^9.39.5"
+    "eslint": "^10.17.0"
   }
 }

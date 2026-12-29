@@ -77,6 +77,16 @@ Run supabase/test.sql on an isolated Supabase test project. It creates temporary
 
 For multi-session checks, sign in with two separate browser profiles, accept an invitation and verify changes to a sprint, task and comment. Edit the same version of a task in both windows and confirm a stale save is rejected. Check that the second user cannot access owner settings.
 
+## Project workflow
+
+Create a project on the board, filter the workspace, and use the star to mark a favorite. Recent and favorite project IDs stay in the current browser. Projects share workspace membership. For separate access boundaries, create separate workspaces.
+
+- Use **Filters → Scope** for workspace-wide search or cancelled tasks. Press / to focus search. Use a task's sprint selector to move it into the backlog.
+- Attach a parent task or blocker to an existing or new task. Finish a blocking task before completing its dependent. Use the description templates for bugs and stories.
+- Open a saved task to post a comment or attach a small PNG or JPEG. Attachments are member-only, download-only database objects. Limits are 1 MiB per file, five images per task and 100 per workspace. The server checks extension, MIME, size and file signature. These checks do not provide malware scanning.
+- Analytics includes remaining and completed counts by UTC day, plus workspace event counts. Days before recorded scope are shown without data. Closing a sprint snapshots velocity as the number of completed tasks at that time. Reopening it clears the snapshot.
+- The transactional SQL test covers dependency checks, attachment validation, project creation, recorded progress and velocity in addition to role tests.
+
 ## Current scope
 
-Designed for small teams. The board reads one Supabase API page per table, with client-side list pages. Reports cover loaded rows and the activity view shows the latest 60 events. The calendar groups tasks by due date. Separate projects, attachments, dependencies, self-service account deletion, historical burndown and billing are outside this release. Production email and Slack delivery require real credentials and destination checks.
+Designed for small teams. The board reads one Supabase API page per table, with client-side list pages. Reports cover loaded rows and the activity view shows the latest 60 events. The calendar groups tasks by due date. Project-specific access lists, self-service account deletion, nested comment replies, project templates and billing are outside this release. Production email and Slack delivery require real credentials and destination checks.

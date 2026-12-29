@@ -430,6 +430,9 @@ export function Metrics({ tasks, cycles }: { tasks: Task[]; cycles: Cycle[] }) {
               <p>
                 {s.goal || "No goal recorded"} · {s.phase}
               </p>
+              {s.velocity != null && (
+                <p>Velocity at close · {s.velocity} completed tasks</p>
+              )}
               <p>{s.retro}</p>
               <div className="track">
                 <div

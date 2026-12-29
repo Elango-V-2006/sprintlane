@@ -37,5 +37,29 @@ set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000001","ema
 update people set access='Admin' where access='Project Manager';
 set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000002","email":"viewer@example.invalid"}';
 do $$begin update teams set name='QA';if not found then raise exception 'admin denied';end if;update people set access='Developer' where access='Owner';if found then raise exception 'owner changed';end if;end$$;
+insert into projects(team,name) select id,'Demo build' from teams where name='QA';
+update tasks set project=(select id from projects);
+insert into tasks(team,title,stage,priority,tag,parent,blocker) select team,'subtask',0,'Critical','Design',id,id from tasks;
+do $$declare t uuid; k uuid; img uuid;denied boolean=false;
+begin
+select team,id into t,k from tasks where title='subtask';
+begin update tasks set stage=3 where id=k;exception when raise_exception then denied=true;end;
+if not denied then raise exception 'dependency failed';end if;
+denied=false;
+begin update tasks set blocker=k where title='test';exception when raise_exception then denied=true;end;
+if not denied then raise exception 'circular link allowed';end if;
+perform public.attach(t,k,'pixel.png','image/png','iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZQAAAAASUVORK5CYII=');
+select id into img from public.files_for(t,k);
+if public.fetch_image(t,img) is null then raise exception 'missing image';end if;
+denied=false;
+begin perform public.attach(t,k,'bad.png','image/png','AAAAAAAAAAAAAAAAAAAAAAAAAAAA');exception when raise_exception then denied=true;end;
+if not denied then raise exception 'invalid image accepted';end if;
+end$$;
+update tasks set cycle=(select id from cycles);
+update tasks set stage=3 where title='test';
+update cycles set phase='Completed';
+do $$begin
+if not exists(select from cycles c cross join lateral trends(c.team,c.id,7) d where c.velocity=1 and d.remaining=1 and d.completed=1 and d.activity>0) then raise exception 'report failed';end if;
+end$$;
 select 'passed' as checks;
 rollback;

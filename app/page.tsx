@@ -47,6 +47,13 @@ import {
   date,
   demo,
 } from "./model";
+import {
+  Trends,
+  Files,
+  ProjectBar,
+  ProjectStats,
+  type Project,
+} from "./project";
 import { Notifications, Discussion, Inbox as Invites, Metrics } from "./tools";
 import { Landing } from "./landing";
 import { Moon, Sun } from "lucide-react";
@@ -103,6 +110,10 @@ export default function Home() {
     [loading, wait] = state(true);
   const ticket = useRef(0),
     drag = useRef<Task | null>(null);
+  const [projects, setProjects] = state<Project[]>([]),
+    [project, selectProject] = state(""),
+    [all, globalSearch] = state(false),
+    [cancelled, archive] = state(false);
   const local = !uid,
     me = local ? "0" : uid,
     { cycles, people, tasks, events } = board;
@@ -116,14 +127,33 @@ export default function Home() {
   const name = local
     ? "Orbit Studio"
     : teams.find((t) => t.id === team)?.name || "My workspace";
-  const pool = tasks.filter((t) =>
+  const scoped = tasks.filter(
+    (t) => (!project || view === 3 || project === t.project) && !t.cancelled,
+  );
+  const pool = scoped.filter((t) =>
     view === 1 ? !t.cycle : view === 2 ? t.person === me : t.cycle === cid,
   );
-  const visible = pool.filter(
+  const visible = (
+    cancelled
+      ? tasks.filter((t) => t.cancelled)
+      : all
+        ? tasks.filter((t) => !t.cancelled)
+        : pool
+  ).filter(
     (t) =>
       (!filter || t.priority === filter) &&
       (!member || t.person === member) &&
-      (t.title + " SL-" + t.num + " " + t.tag)
+      (
+        t.title +
+        " SL-" +
+        t.num +
+        " " +
+        t.tag +
+        " " +
+        t.detail +
+        " " +
+        (projects.find((p) => p.id === t.project)?.name || "")
+      )
         .toLowerCase()
         .includes(q.toLowerCase()),
   );
@@ -138,6 +168,8 @@ export default function Home() {
   const done = pool.filter((t) => t.stage === 3).length,
     pct = pool.length ? Math.round((done * 100) / pool.length) : 0;
   function reset() {
+    globalSearch(false);
+    archive(false);
     turn(0);
     cal(false);
     find("");
@@ -159,6 +191,8 @@ export default function Home() {
   }
   function switching(id: string) {
     ticket.current++;
+    setProjects([]);
+    selectProject("");
     choose(id);
     pick("");
     set(empty);
@@ -250,7 +284,7 @@ export default function Home() {
   async function refresh() {
     if (!team || !uid) return;
     const n = ++ticket.current;
-    const [c, p, t, e] = await Promise.all([
+    const [c, p, t, e, pr] = await Promise.all([
       db
         .from("cycles")
         .select("*")
@@ -260,7 +294,7 @@ export default function Home() {
       db
         .from("tasks")
         .select(
-          "id,num,title,detail,stage,tag,priority,due,person,cycle,rev,created,updated,reporter,starts,hours",
+          "id,num,title,detail,stage,tag,priority,due,person,cycle,rev,created,updated,reporter,starts,hours,project,parent,blocker,cancelled",
         )
         .eq("team", team)
         .order("num", { ascending: false }),
@@ -270,10 +304,12 @@ export default function Home() {
         .eq("team", team)
         .order("id", { ascending: false })
         .limit(60),
+      db.from("projects").select("id,name").eq("team", team).order("name"),
     ]);
     if (n !== ticket.current) return;
-    const failure = c.error || p.error || t.error || e.error;
+    const failure = c.error || p.error || t.error || e.error || pr.error;
     if (failure) return warn(failure.message);
+    setProjects(pr.data!);
     set({ cycles: c.data!, people: p.data!, tasks: t.data!, events: e.data! });
   }
   useEffect(() => {
@@ -288,6 +324,16 @@ export default function Home() {
     const pulse = setInterval(beat, 30000);
     const ch = db
       .channel("board-" + team)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "projects",
+          filter: "team=eq." + team,
+        },
+        refresh,
+      )
       .on(
         "postgres_changes",
         {
@@ -424,6 +470,18 @@ export default function Home() {
       string
     >;
     act(async () => {
+      if (modal === "New project") {
+        const { data, error } = await db
+          .from("projects")
+          .insert({ team, name: f.name.trim() })
+          .select()
+          .single();
+        if (error) throw error;
+        selectProject(data.id);
+        await refresh();
+        nav(0);
+        return;
+      }
       if (modal === "Notifications") return;
       if (modal === "Forgot password") {
         const r = await db.auth.resetPasswordForEmail(f.email.trim(), {
@@ -561,7 +619,11 @@ export default function Home() {
         ...draft!,
         title: f.title.trim(),
         detail: f.detail,
-        stage: +f.stage,
+        stage: f.stage === "cancelled" ? draft!.stage : +f.stage,
+        cancelled: f.stage === "cancelled",
+        project: f.project || null,
+        parent: f.parent || null,
+        blocker: f.blocker || null,
         priority: f.priority,
         person: f.person || null,
         cycle: f.cycle || null,
@@ -606,7 +668,7 @@ export default function Home() {
       <button
         key={t.id}
         className={"card " + (list ? "row" : "")}
-        draggable={!!write}
+        draggable={!!write && !all && !cancelled}
         onDragStart={() => (drag.current = t)}
         onDragEnd={() => (drag.current = null)}
         onClick={() => task(t)}
@@ -616,6 +678,14 @@ export default function Home() {
           <Ellipsis size={17} />
         </div>
         <strong>{t.title}</strong>
+        {t.cancelled && <p>Cancelled</p>}
+        {t.parent && (
+          <p>Subtask of SL-{tasks.find((x) => x.id === t.parent)?.num}</p>
+        )}
+        {t.blocker &&
+          tasks.some(
+            (x) => x.id === t.blocker && !x.cancelled && x.stage !== 3,
+          ) && <p className="High">Blocked</p>}
         <div className="meta">
           <span>SL-{t.num}</span>
           <span className={t.priority}>
@@ -870,9 +940,38 @@ export default function Home() {
                   </div>
                 </div>
               )}
-              {view === 3 && <Metrics tasks={tasks} cycles={cycles} />}
+              {view === 3 && (
+                <>
+                  {!local && cid && (
+                    <Trends
+                      key={cid}
+                      db={db}
+                      team={team}
+                      sprint={cid}
+                      event={events[0]?.at}
+                    />
+                  )}
+                  {!local && <ProjectStats tasks={tasks} projects={projects} />}
+                  <Metrics
+                    tasks={tasks.filter((t) => !t.cancelled)}
+                    cycles={cycles}
+                  />
+                </>
+              )}
               {view <= 2 && (
                 <>
+                  {!local && team && (
+                    <ProjectBar
+                      storage={uid + team}
+                      projects={projects}
+                      selected={project}
+                      select={(v) => {
+                        selectProject(v);
+                        reset();
+                      }}
+                      create={plan ? () => popup("New project") : undefined}
+                    />
+                  )}
                   <div className="toolbar">
                     <select
                       aria-label="Sort"
@@ -938,9 +1037,15 @@ export default function Home() {
                       Filter
                     </button>
                   </div>
-                  {(q || member || filter) && (
+                  {(q || member || filter || all || cancelled) && (
                     <button className="mb-3" onClick={reset}>
-                      {visible.length} results · Clear filters <X size={14} />
+                      {visible.length}{" "}
+                      {all
+                        ? "workspace results"
+                        : cancelled
+                          ? "cancelled tasks"
+                          : "results"}{" "}
+                      · Clear filters <X size={14} />
                     </button>
                   )}
                   {calendar ? (
@@ -1220,8 +1325,27 @@ export default function Home() {
             ) : modal === "Filters" ? (
               <>
                 <label>
+                  Scope
+                  <select
+                    value={cancelled ? "cancelled" : all ? "all" : "here"}
+                    onChange={(e) => {
+                      archive(e.target.value === "cancelled");
+                      globalSearch(e.target.value === "all");
+                      turn(0);
+                      if (e.target.value !== "here") toggle(true);
+                    }}
+                  >
+                    <option value="here">Current view</option>
+                    <option value="all">Entire workspace</option>
+                    <option value="cancelled">Cancelled tasks</option>
+                  </select>
+                </label>
+                <label>
                   Priority
-                  <select value={filter} onChange={(e) => by(e.target.value)}>
+                  <select
+                    value={filter}
+                    onChange={(e) => (turn(0), by(e.target.value))}
+                  >
                     <option value="">All priorities</option>
                     {priorities.map((x) => (
                       <option key={x}>{x}</option>
@@ -1230,7 +1354,10 @@ export default function Home() {
                 </label>
                 <label>
                   Assignee
-                  <select value={member} onChange={(e) => who(e.target.value)}>
+                  <select
+                    value={member}
+                    onChange={(e) => (turn(0), who(e.target.value))}
+                  >
                     <option value="">Everyone</option>
                     {people.map((p) => (
                       <option key={p.uid} value={p.uid}>
@@ -1249,7 +1376,12 @@ export default function Home() {
               </>
             ) : (
               <>
-                {modal === "Forgot password" ? (
+                {modal === "New project" ? (
+                  <label>
+                    Project name
+                    <input name="name" required maxLength={80} />
+                  </label>
+                ) : modal === "Forgot password" ? (
                   <label>
                     Account email
                     <input required name="email" type="email" />
@@ -1446,6 +1578,51 @@ export default function Home() {
                 ) : (
                   draft && (
                     <fieldset disabled={!write}>
+                      {!draft.id && (
+                        <label>
+                          Start from a template
+                          <select
+                            defaultValue=""
+                            onChange={(e) => {
+                              const form = e.target.form!;
+                              const el = form.elements.namedItem(
+                                "detail",
+                              ) as HTMLTextAreaElement;
+                              if (el.value && !confirm("Replace description?"))
+                                return;
+                              el.value =
+                                e.target.value === "bug"
+                                  ? "Steps to reproduce\n\nExpected result\n\nActual result"
+                                  : e.target.value === "story"
+                                    ? "As a … I want … so that …\n\nAcceptance criteria"
+                                    : "";
+                            }}
+                          >
+                            <option value="">Blank</option>
+                            <option value="bug">Bug report</option>
+                            <option value="story">User story</option>
+                          </select>
+                        </label>
+                      )}
+                      {!local && (
+                        <label>
+                          Project
+                          <select
+                            name="project"
+                            defaultValue={
+                              draft.id ? draft.project || "" : project
+                            }
+                          >
+                            <option value="">No project</option>
+                            {projects.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+
                       <label>
                         Title
                         <input
@@ -1467,7 +1644,13 @@ export default function Home() {
                       <div className="grid grid-cols-2 gap-3">
                         <label>
                           Status
-                          <select name="stage" defaultValue={draft.stage}>
+                          <select
+                            name="stage"
+                            defaultValue={
+                              draft.cancelled ? "cancelled" : draft.stage
+                            }
+                          >
+                            <option value="cancelled">Cancelled</option>
                             {stages.map((x, i) => (
                               <option key={x} value={i}>
                                 {x}
@@ -1554,17 +1737,47 @@ export default function Home() {
                           · {new Date(draft.created).toLocaleDateString()}
                         </p>
                       )}
+                      <div className="grid grid-cols-2 gap-3">
+                        {(["parent", "blocker"] as const).map((key) => (
+                          <label key={key}>
+                            {key === "parent" ? "Parent task" : "Blocked by"}
+                            <select name={key} defaultValue={draft[key] || ""}>
+                              <option value="">None</option>
+                              {tasks
+                                .filter((t) => t.id !== draft.id)
+                                .map((t) => (
+                                  <option key={t.id} value={t.id}>
+                                    SL-{t.num} · {t.title}
+                                  </option>
+                                ))}
+                            </select>
+                          </label>
+                        ))}
+                      </div>
                     </fieldset>
                   )
                 )}
                 {modal === "Task details" && draft?.id && !local && (
-                  <Discussion
-                    team={team}
-                    db={db}
-                    id={draft.id}
-                    people={people}
-                    write={write}
-                  />
+                  <>
+                    <Files db={db} team={team} task={draft.id} write={write} />
+                    <details>
+                      <summary>Recent task history</summary>
+                      {events
+                        .filter((e) => e.task === draft.id)
+                        .map((e, i) => (
+                          <p key={i}>
+                            {new Date(e.at).toLocaleString()} · {e.body}
+                          </p>
+                        ))}
+                    </details>
+                    <Discussion
+                      team={team}
+                      db={db}
+                      id={draft.id}
+                      people={people}
+                      write={write}
+                    />
+                  </>
                 )}
                 {err && <p role="alert">{err}</p>}
                 <div className="line">

@@ -6,6 +6,7 @@ export type Cycle = {
   goal?: string;
   retro?: string;
   phase?: string;
+  velocity?: number | null;
 };
 export type Person = {
   seen?: string;
@@ -30,12 +31,16 @@ export type Task = {
   created?: string;
   updated?: string;
   reporter?: string;
+  project?: string | null;
+  parent?: string | null;
+  blocker?: string | null;
+  cancelled?: boolean;
 };
 export type Board = {
   cycles: Cycle[];
   people: Person[];
   tasks: Task[];
-  events: { body: string; at: string }[];
+  events: { task?: string; body: string; at: string }[];
 };
 export const empty: Board = { cycles: [], people: [], tasks: [], events: [] };
 export const stages = ["To do", "In progress", "In review", "Done"],

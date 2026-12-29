@@ -1,0 +1,21 @@
+begin;
+insert into auth.users(id,email,email_confirmed_at) values('00000000-0000-4000-8000-000000000001','owner@example.invalid',now()),('00000000-0000-4000-8000-000000000002','viewer@example.invalid',now());
+set local role authenticated;
+set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000001","email":"owner@example.invalid"}';
+select new_team('private');
+select new_team('shared');
+select add_member(id,'viewer@example.invalid','Viewer') from teams where name='shared';
+insert into tasks(team,title,stage,priority,tag,person) select id,'test',0,'High','Engineering','00000000-0000-4000-8000-000000000002' from teams where name='shared';
+set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000002","email":"viewer@example.invalid"}';
+do $$ begin
+if (select count(*) from teams)<>1 or (select count(*) from events)<>1 then raise exception 'read isolation failure'; end if;
+update tasks set stage=3;
+if found then raise exception 'viewer write';end if;
+update people set access='Editor';
+if found then raise exception 'viewer escalation';end if;end $$;
+set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000001","email":"owner@example.invalid"}';
+update people set access='Editor' where access='Viewer';
+set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000002","email":"viewer@example.invalid"}';
+update tasks set stage=2 where rev=1;
+do $$begin if not exists(select from tasks where rev=2 and stage=2) then raise exception 'editor failure';end if;end$$;
+rollback;

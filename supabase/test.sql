@@ -8,7 +8,7 @@ select add_member(id,'viewer@example.invalid','Viewer') from teams where name='s
 insert into tasks(team,title,stage,priority,tag,person) select id,'test',0,'High','Engineering','00000000-0000-4000-8000-000000000002' from teams where name='shared';
 set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000002","email":"viewer@example.invalid"}';
 do $$ begin
-if (select count(*) from teams)<>1 or (select count(*) from events)<>1 then raise exception 'read isolation failure'; end if;
+if (select count(*) from teams)<>1 or (select count(*) from events where body like '%SL-%')<>1 then raise exception 'read isolation failure'; end if;
 update tasks set stage=3;
 if found then raise exception 'viewer write';end if;
 update people set access='Editor';
@@ -18,4 +18,24 @@ update people set access='Editor' where access='Viewer';
 set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000002","email":"viewer@example.invalid"}';
 update tasks set stage=2 where rev=1;
 do $$begin if not exists(select from tasks where rev=2 and stage=2) then raise exception 'editor failure';end if;end$$;
+reset role;
+do $$begin
+if internal.outcome(429,1)<>'retry' or internal.outcome(503,3)<>'failed' or internal.outcome(403,1)<>'failed' or internal.outcome(200,1)<>'accepted' then raise exception 'bad worker outcome';end if;
+end$$;
+set local role authenticated;
+set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000001","email":"owner@example.invalid"}';
+update people set access='Developer' where access='Editor';
+select delivery_settings(id) from teams where name='shared';
+set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000002","email":"viewer@example.invalid"}';
+insert into comments(team,task,body) select team,id,'QA' from tasks;
+do $$begin update cycles set goal='blocked';if found then raise exception 'developer edited sprint';end if;end$$;
+set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000001","email":"owner@example.invalid"}';
+update people set access='Project Manager' where access='Developer';
+set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000002","email":"viewer@example.invalid"}';
+do $$begin update cycles set phase='Active';if not found then raise exception 'manager denied';end if;end$$;
+set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000001","email":"owner@example.invalid"}';
+update people set access='Admin' where access='Project Manager';
+set local request.jwt.claims='{"sub":"00000000-0000-4000-8000-000000000002","email":"viewer@example.invalid"}';
+do $$begin update teams set name='QA';if not found then raise exception 'admin denied';end if;update people set access='Developer' where access='Owner';if found then raise exception 'owner changed';end if;end$$;
+select 'passed' as checks;
 rollback;

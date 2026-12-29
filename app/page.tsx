@@ -47,7 +47,18 @@ import {
   date,
   demo,
 } from "./model";
+import { Notifications, Discussion, Inbox as Invites, Metrics } from "./tools";
+import { Landing } from "./landing";
+import { Moon, Sun } from "lucide-react";
 import { Scenery } from "./scenery";
+const origin = process.env.NEXT_PUBLIC_SITE_URL;
+if (origin && !/^https:\/\/[a-zA-Z0-9.-]+$/.test(origin))
+  throw Error("Invalid site origin");
+if (
+  !process.env.NEXT_PUBLIC_SUPABASE_URL ||
+  !process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+)
+  throw Error("Missing Supabase public configuration");
 const db = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
   process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
@@ -65,6 +76,13 @@ const icons = [Columns3, Inbox, UserRound, ChartNoAxesCombined, Users, Bell],
 const colors = ["#64748b", "#de8a16", "#8361d9", "#10936b"];
 type Team = { id: string; name: string };
 export default function Home() {
+  const [explore, preview] = state(false),
+    [dark, theme] = state(false),
+    [sort, order] = state("Newest"),
+    [names, find] = state(""),
+    [page, turn] = state(0),
+    [calendar, cal] = state(false),
+    [tick, setTick] = state(0);
   const [uid, user] = state(""),
     [teams, setTeams] = state<Team[]>([]),
     [team, choose] = state(""),
@@ -92,7 +110,9 @@ export default function Home() {
     cid = sprint?.id || null,
     role = people.find((p) => p.uid === me)?.access,
     owner = role === "Owner",
-    write = owner || role === "Editor";
+    manage = owner || role === "Admin",
+    plan = manage || role === "Editor" || role === "Project Manager",
+    write = plan || role === "Developer";
   const name = local
     ? "Orbit Studio"
     : teams.find((t) => t.id === team)?.name || "My workspace";
@@ -107,9 +127,20 @@ export default function Home() {
         .toLowerCase()
         .includes(q.toLowerCase()),
   );
+  if (sort === "Due date")
+    visible.sort((a, b) => (a.due || "9999").localeCompare(b.due || "9999"));
+  if (sort === "Priority")
+    visible.sort(
+      (a, b) =>
+        ["Critical", "High", "Medium", "Low"].indexOf(a.priority) -
+        ["Critical", "High", "Medium", "Low"].indexOf(b.priority),
+    );
   const done = pool.filter((t) => t.stage === 3).length,
     pct = pool.length ? Math.round((done * 100) / pool.length) : 0;
   function reset() {
+    turn(0);
+    cal(false);
+    find("");
     search("");
     by("");
     who("");
@@ -134,7 +165,19 @@ export default function Home() {
     nav(0);
   }
   useEffect(() => {
+    theme(localStorage.getItem("theme") === "night");
     const { data } = db.auth.onAuthStateChange((event, s) => {
+      if (event === "PASSWORD_RECOVERY") {
+        user(s?.user.id || "");
+        wait(false);
+        popup("Reset password");
+        return;
+      }
+      if (event === "SIGNED_OUT") {
+        switching("");
+        setTeams([]);
+        preview(false);
+      }
       if (
         event === "INITIAL_SESSION" ||
         event === "SIGNED_IN" ||
@@ -145,6 +188,19 @@ export default function Home() {
       }
     });
     const keys = (e: KeyboardEvent) => {
+      if (
+        e.key === "/" &&
+        !(
+          e.target instanceof HTMLInputElement ||
+          e.target instanceof HTMLTextAreaElement
+        )
+      ) {
+        const el = document.querySelector<HTMLInputElement>(".search input");
+        if (el) {
+          e.preventDefault();
+          el.focus();
+        }
+      }
       if (e.key === "Escape") {
         open("");
         show(false);
@@ -167,15 +223,21 @@ export default function Home() {
       window.addEventListener("storage", load);
       return () => window.removeEventListener("storage", load);
     }
-    let active = true;
+    let active = true,
+      initialized = false;
     async function loadTeams() {
       const { data, error } = await db.from("teams").select("*").order("name");
       if (!active) return;
       if (error) return warn(error.message);
       setTeams(data);
-      if (!data.some((t) => t.id === team)) {
+      if (
+        !data.some((t) => t.id === team) &&
+        (data.length || team || !initialized)
+      ) {
+        initialized = true;
         switching(data[0]?.id || "");
-        if (!data.length) open("Workspace");
+        if (!data.length)
+          open((m) => (m === "Reset password" ? m : "Workspace"));
       }
     }
     loadTeams();
@@ -197,7 +259,9 @@ export default function Home() {
       db.from("people").select("*").eq("team", team),
       db
         .from("tasks")
-        .select("id,num,title,detail,stage,tag,priority,due,person,cycle,rev")
+        .select(
+          "id,num,title,detail,stage,tag,priority,due,person,cycle,rev,created,updated,reporter,starts,hours",
+        )
         .eq("team", team)
         .order("num", { ascending: false }),
       db
@@ -215,6 +279,13 @@ export default function Home() {
   useEffect(() => {
     if (!uid || !team) return;
     refresh();
+    const beat = () => {
+      setTick(Date.now());
+      if (!document.hidden)
+        void db.rpc("heartbeat", { t: team }).then(() => {});
+    };
+    beat();
+    const pulse = setInterval(beat, 30000);
     const ch = db
       .channel("board-" + team)
       .on(
@@ -255,6 +326,7 @@ export default function Home() {
     return () => {
       ticket.current++;
       clearInterval(id);
+      clearInterval(pulse);
       sync(false);
       db.removeChannel(ch);
     };
@@ -281,7 +353,7 @@ export default function Home() {
   }
   async function save(t: Task, remove = false) {
     if (!write) return;
-    const { id, num, rev, ...fields } = t;
+    const { id, num, rev, created, updated, reporter, ...fields } = t;
     if (local) {
       const updated = {
         ...t,
@@ -300,6 +372,13 @@ export default function Home() {
         (remove ? "Removed " : id ? "Updated " : "Created ") + t.title,
       );
     } else {
+      if (id)
+        set((b) => ({
+          ...b,
+          tasks: remove
+            ? b.tasks.filter((x) => x.id !== id)
+            : b.tasks.map((x) => (x.id === id ? t : x)),
+        }));
       const query = id
         ? (remove ? db.from("tasks").delete() : db.from("tasks").update(fields))
             .eq("id", id)
@@ -307,7 +386,11 @@ export default function Home() {
             .eq("rev", rev)
         : db.from("tasks").insert({ ...fields, team });
       const { error, data } = await query.select("id");
-      if (error) throw error;
+      if (error) {
+        set(board);
+        await refresh();
+        throw error;
+      }
       await refresh();
       if (!data.length)
         throw Error(
@@ -341,10 +424,47 @@ export default function Home() {
       string
     >;
     act(async () => {
+      if (modal === "Notifications") return;
+      if (modal === "Forgot password") {
+        const r = await db.auth.resetPasswordForEmail(f.email.trim(), {
+          redirectTo: (origin || location.origin) + "/",
+        });
+        if (r.error) throw r.error;
+        warn(
+          "If the account is eligible, check its inbox for the recovery link.",
+        );
+        return;
+      }
+      if (modal === "Reset password") {
+        const r = await db.auth.updateUser({ password: f.password });
+        if (r.error) throw r.error;
+        open("");
+        return;
+      }
+      if (modal === "Profile") {
+        const r = await db.rpc("my_name", { t: team, label: f.name });
+        if (r.error) throw r.error;
+        if (manage && f.org !== name) {
+          const x = await db
+            .from("teams")
+            .update({ name: f.org })
+            .eq("id", team);
+          if (x.error) throw x.error;
+          setTeams(
+            teams.map((t) => (t.id === team ? { ...t, name: f.org } : t)),
+          );
+        }
+        await refresh();
+        open("");
+        return;
+      }
       if (modal === "Sign in") {
         const creds = { email: f.email.trim(), password: f.password };
         const { data, error } = signup
-          ? await db.auth.signUp(creds)
+          ? await db.auth.signUp({
+              ...creds,
+              options: { emailRedirectTo: (origin || location.origin) + "/" },
+            })
           : await db.auth.signInWithPassword(creds);
         if (error) throw error;
         if (!data.session) {
@@ -364,11 +484,41 @@ export default function Home() {
         switching(data);
         return;
       }
-      if (modal === "New sprint") {
+      if (modal === "New sprint" || modal === "Edit sprint") {
         if (f.starts > f.ends)
           throw Error("Choose an end date on or after the start date.");
-        const s = { name: f.name.trim(), starts: f.starts, ends: f.ends };
+        const s = {
+          name: f.name.trim(),
+          starts: f.starts,
+          ends: f.ends,
+          phase: f.phase,
+          goal: f.goal,
+          retro: f.retro,
+        };
         if (!s.name) throw Error("Enter a sprint name.");
+        if (modal === "Edit sprint") {
+          if (local)
+            persist(
+              {
+                ...board,
+                cycles: cycles.map((c) => (c.id === cid ? { ...c, ...s } : c)),
+              },
+              "Updated " + s.name,
+            );
+          else {
+            const r = await db
+              .from("cycles")
+              .update(s)
+              .eq("id", cid)
+              .eq("team", team)
+              .select()
+              .single();
+            if (r.error) throw r.error;
+            await refresh();
+          }
+          open("");
+          return;
+        }
         if (local) {
           const id = crypto.randomUUID();
           persist(
@@ -379,7 +529,14 @@ export default function Home() {
         } else {
           const { data, error } = await db
             .from("cycles")
-            .insert({ ...s, team })
+            .insert({
+              name: s.name,
+              starts: s.starts,
+              ends: s.ends,
+              goal: s.goal,
+              phase: s.phase,
+              team,
+            })
             .select()
             .single();
           if (error) throw error;
@@ -389,18 +546,14 @@ export default function Home() {
         nav(0);
         return;
       }
-      if (modal === "Add teammate" || modal === "Notifications") {
-        const { error } =
-          modal === "Notifications"
-            ? await db.rpc("set_hook", { t: team, url: f.url.trim() })
-            : await db.rpc("add_member", {
-                t: team,
-                email_address: f.email,
-                level_name: f.access,
-              });
+      if (modal === "Add teammate") {
+        const { error } = await db.rpc("invite", {
+          t: team,
+          address: f.email,
+          permission: f.access,
+        });
         if (error) throw error;
-        await refresh();
-        open("");
+        popup("Invitation created");
         return;
       }
       if (!f.title.trim()) throw Error("Enter a task title.");
@@ -414,6 +567,8 @@ export default function Home() {
         cycle: f.cycle || null,
         due: f.due || null,
         tag: f.tag,
+        starts: f.starts || null,
+        hours: f.hours ? Number(f.hours) : null,
       });
     });
   }
@@ -444,7 +599,9 @@ export default function Home() {
     );
   }
   function card(t: Task) {
-    const Icon = [ArrowUp, Minus, ArrowDown][priorities.indexOf(t.priority)];
+    const Icon = [ArrowUp, Minus, ArrowDown, ArrowUp][
+      priorities.indexOf(t.priority)
+    ];
     return (
       <button
         key={t.id}
@@ -509,399 +666,533 @@ export default function Home() {
     </label>
   );
   return (
-    <div className="shell">
-      {menu && <div className="veil" onClick={() => show(false)} />}
-      <aside className={menu ? "shown" : ""}>
-        <div className="brand">
-          <i>
-            <Layers size={22} />
-          </i>
-          Sprintlane
+    <div className={dark ? "shell night" : "shell"}>
+      {loading ? (
+        <div className="skeleton" role="status">
+          Opening SprintLane…
         </div>
-        <button
-          className="org"
-          onClick={() => popup(local ? "Sign in" : "Workspace")}
-        >
-          <span className="tile">
-            <FolderKanban size={18} />
-          </span>
-          <b>{name}</b>
-          <ChevronsUpDown size={15} />
-        </button>
-        <small>Workspace</small>
-        {views.map((v, i) => {
-          const I = icons[i];
-          return (
-            <button
-              key={i}
-              className={"nav " + (view === i ? "selected" : "")}
-              onClick={() => nav(i)}
-            >
-              <I />
-              {v}
-              {i === 1 && <em>{tasks.filter((t) => !t.cycle).length}</em>}
-            </button>
-          );
-        })}
-        <small>
-          Sprints{" "}
-          {write && (
-            <button aria-label="New sprint" onClick={() => popup("New sprint")}>
-              <Plus />
-            </button>
-          )}
-        </small>
-        <div className="cycles">
-          {cycles.map((s) => (
-            <button
-              className="nav"
-              key={s.id}
-              onClick={() => {
-                pick(s.id);
-                nav(0);
-              }}
-            >
-              <span className={"dot " + (cid === s.id ? "green" : "")} />
-              {s.name}
-            </button>
-          ))}
-        </div>
-        <div className="bottom">
-          {local ? (
-            <>
-              <b>Demo workspace</b>
-              <p>
-                Changes stay in this browser. Sign in to work with your team.
-              </p>
-              <button className="outline" onClick={() => popup("Sign in")}>
-                <LogIn />
-                Sign in
-              </button>
-            </>
-          ) : (
-            <>
-              <div className="flex gap-2 items-center">
-                {avatar(me)}
-                {role}
-              </div>
-              <button
-                className="nav"
-                onClick={() =>
-                  act(async () => {
-                    await db.auth.signOut({ scope: "local" });
-                    switching("");
-                    setTeams([]);
-                  })
-                }
-              >
-                <LogOut />
-                Sign out
-              </button>
-            </>
-          )}
-        </div>
-      </aside>
-      <main>
-        <header>
-          <button
-            className="mobile"
-            aria-label="Menu"
-            onClick={() => show(true)}
-          >
-            <Menu />
-          </button>
-          <span className="crumb">
-            <PanelLeft />
-            {name}
-            <ChevronRight size={14} />
-          </span>
-          {views[view]}
-          <div className="grow" />
-          <button title="Activity" onClick={() => nav(5)}>
-            <Bell />
-          </button>
-          <button
-            title="Account"
-            onClick={() => popup(local ? "Sign in" : "Workspace")}
-          >
-            {avatar(me)}
-          </button>
-        </header>
-        <section>
-          <div className="line heading">
-            <h1>{views[view]}</h1>
-            <div className="grow" />
-            {view <= 2 && write && (
-              <button className="primary" onClick={() => task()}>
-                <Plus />
-                New task
-              </button>
-            )}
-            {view === 4 && (owner || local) && teamButton}
-          </div>
-          {err && !modal && <p role="alert">{err}</p>}
-          {!local && !team && (
-            <button className="primary" onClick={() => popup("Workspace")}>
-              Create workspace
-            </button>
-          )}
-          {(view === 0 || view === 3) && sprint && (
-            <div className="hero">
-              <Scenery />
-              <div className="relative">
-                <div className="flex items-center gap-3">
-                  {sprintSelect}
-                  <span className="dates">
-                    {fmt(sprint.starts)} – {fmt(sprint.ends)}
-                  </span>
-                </div>
-                <div className="progress">
-                  <div className="line">
-                    <b>
-                      {done} of {pool.length} tasks completed
-                    </b>
-                    <b>{pct}%</b>
-                  </div>
-                  <div className="track">
-                    <div style={{ width: pct + "%" }} />
-                  </div>
-                </div>
-              </div>
+      ) : local && !explore ? (
+        <Landing
+          sign={(create) => {
+            register(create);
+            popup("Sign in");
+          }}
+          demo={() => preview(true)}
+          dark={dark}
+          theme={() => {
+            theme(!dark);
+            localStorage.setItem("theme", dark ? "day" : "night");
+          }}
+        />
+      ) : (
+        <>
+          {menu && <div className="veil" onClick={() => show(false)} />}
+          <aside className={menu ? "shown" : ""}>
+            <div className="brand">
+              <i>
+                <Layers size={22} />
+              </i>
+              Sprintlane
             </div>
-          )}
-          {view <= 2 && (
-            <>
-              <div className="toolbar">
-                <div className="modes">
-                  <button
-                    className={!list ? "on" : ""}
-                    onClick={() => toggle(false)}
-                  >
-                    <Columns3 />
-                    Board
-                  </button>
-                  <button
-                    className={list ? "on" : ""}
-                    onClick={() => toggle(true)}
-                  >
-                    <List />
-                    List
-                  </button>
-                </div>
-                <div className="grow" />
-                <div className="faces">
-                  {people.slice(0, 5).map((p) => (
-                    <button
-                      key={p.uid}
-                      className={member === p.uid ? "picked" : ""}
-                      onClick={() => who(member === p.uid ? "" : p.uid)}
-                    >
-                      {avatar(p.uid)}
-                    </button>
-                  ))}
-                  <button title="Team" onClick={() => nav(4)}>
-                    <Plus size={14} />
-                  </button>
-                </div>
-                <label className="search">
-                  <Search />
-                  <input
-                    placeholder="Search tasks"
-                    value={q}
-                    onChange={(e) => search(e.target.value)}
-                  />
-                </label>
+            <button
+              className="org"
+              onClick={() => popup(local ? "Sign in" : "Workspace")}
+            >
+              <span className="tile">
+                <FolderKanban size={18} />
+              </span>
+              <b>{name}</b>
+              <ChevronsUpDown size={15} />
+            </button>
+            <small>Workspace</small>
+            {views.map((v, i) => {
+              const I = icons[i];
+              return (
                 <button
-                  className={"outline " + (filter || member ? "active" : "")}
-                  onClick={() => popup("Filters")}
+                  key={i}
+                  className={"nav " + (view === i ? "selected" : "")}
+                  onClick={() => nav(i)}
                 >
-                  <SlidersHorizontal />
-                  Filter
+                  <I />
+                  {v}
+                  {i === 1 && <em>{tasks.filter((t) => !t.cycle).length}</em>}
                 </button>
-              </div>
-              {(q || member || filter) && (
-                <button className="mb-3" onClick={reset}>
-                  {visible.length} results · Clear filters <X size={14} />
+              );
+            })}
+            <small>
+              Sprints{" "}
+              {plan && (
+                <button
+                  aria-label="New sprint"
+                  onClick={() => popup("New sprint")}
+                >
+                  <Plus />
                 </button>
               )}
-              {list ? (
-                <div className="rows">
-                  {visible.map(card)}
-                  {!visible.length && <p>No matching tasks</p>}
-                </div>
+            </small>
+            <div className="cycles">
+              {cycles.map((s) => (
+                <button
+                  className="nav"
+                  key={s.id}
+                  onClick={() => {
+                    pick(s.id);
+                    nav(0);
+                  }}
+                >
+                  <span className={"dot " + (cid === s.id ? "green" : "")} />
+                  {s.name}
+                </button>
+              ))}
+            </div>
+            <div className="bottom">
+              {local ? (
+                <>
+                  <b>Demo workspace</b>
+                  <p>
+                    Changes stay in this browser. Sign in to work with your
+                    team.
+                  </p>
+                  <button className="outline" onClick={() => popup("Sign in")}>
+                    <LogIn />
+                    Sign in
+                  </button>
+                </>
               ) : (
-                <div className="lanes">
-                  {stages.map((s, i) => {
-                    const items = visible.filter((t) => t.stage === i),
-                      Dot = dots[i];
-                    return (
-                      <article
-                        key={s}
-                        onDragOver={(e) => e.preventDefault()}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          const t = drag.current;
-                          if (t && t.stage !== i)
-                            act(() => save({ ...t, stage: i }));
-                        }}
-                      >
-                        <div className="lane">
-                          <Dot color={colors[i]} />
-                          {s}
-                          <em>{items.length}</em>
-                          <div className="grow" />
-                          {write && (
-                            <button
-                              aria-label={"Add to " + s}
-                              onClick={() => task(undefined, i)}
-                            >
-                              <Plus />
-                            </button>
-                          )}
-                        </div>
-                        {items.map(card)}
-                        {write && (
-                          <button
-                            className="add"
-                            onClick={() => task(undefined, i)}
-                          >
-                            <Plus />
-                            Add task
-                          </button>
-                        )}
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
-            </>
-          )}
-          {view === 3 && (
-            <div className="grid gap-5 md:grid-cols-2">
-              {["Status", "Assignee", "Priority", "Category"].map(
-                (title, i) => (
-                  <div className="panel" key={title}>
-                    <h2>{title}</h2>
-                    {[
-                      stages,
-                      [...people.map((p) => p.name), "Unassigned"],
-                      priorities,
-                      tags,
-                    ][i].map((label, j) => {
-                      const count = pool.filter(
-                        (t) =>
-                          [
-                            t.stage === j,
-                            t.person === (people[j]?.uid || null),
-                            t.priority === label,
-                            t.tag === label,
-                          ][i],
-                      ).length;
-                      return (
-                        <div className="my-4" key={j}>
-                          <div className="line">
-                            {label}
-                            <b>{count}</b>
-                          </div>
-                          <div className="track">
-                            <div
-                              style={{
-                                background: colors[j % 4],
-                                width: (100 * count) / (pool.length || 1) + "%",
-                              }}
-                            />
-                          </div>
-                        </div>
-                      );
-                    })}
+                <>
+                  <div className="flex gap-2 items-center">
+                    {avatar(me)}
+                    {role}
                   </div>
-                ),
+                  <button
+                    className="nav"
+                    onClick={() =>
+                      act(async () => {
+                        await db.auth.signOut({ scope: "local" });
+                        switching("");
+                        setTeams([]);
+                      })
+                    }
+                  >
+                    <LogOut />
+                    Sign out
+                  </button>
+                </>
               )}
             </div>
-          )}
-          {view === 4 && (
-            <div className="panel">
-              {people.map((p) => (
-                <div className="person" key={p.uid}>
-                  {avatar(p.uid)}
-                  {p.name}
-                  <div className="grow" />
-                  {owner && !local && p.uid !== me ? (
-                    <>
-                      <select
-                        aria-label={"Role for " + p.name}
-                        value={p.access}
-                        onChange={(e) =>
-                          act(async () => {
-                            const { error } = await db
-                              .from("people")
-                              .update({ access: e.target.value })
-                              .eq("team", team)
-                              .eq("uid", p.uid);
-                            if (error) throw error;
-                            await refresh();
-                          })
-                        }
-                      >
-                        <option>Editor</option>
-                        <option>Viewer</option>
-                      </select>
+          </aside>
+          <main>
+            <header>
+              <button
+                aria-label="Switch theme"
+                onClick={() => {
+                  theme(!dark);
+                  localStorage.setItem("theme", dark ? "day" : "night");
+                }}
+              >
+                {dark ? <Sun /> : <Moon />}
+              </button>
+              <button
+                className="mobile"
+                aria-label="Menu"
+                onClick={() => show(true)}
+              >
+                <Menu />
+              </button>
+              <span className="crumb">
+                <PanelLeft />
+                {name}
+                <ChevronRight size={14} />
+              </span>
+              {views[view]}
+              <div className="grow" />
+              <button title="Activity" onClick={() => nav(5)}>
+                <Bell />
+              </button>
+              <button
+                title="Account"
+                onClick={() => popup(local ? "Sign in" : "Workspace")}
+              >
+                {avatar(me)}
+              </button>
+            </header>
+            <section>
+              <div className="line heading">
+                <h1>{views[view]}</h1>
+                <div className="grow" />
+                {view <= 2 && write && (
+                  <button className="primary" onClick={() => task()}>
+                    <Plus />
+                    New task
+                  </button>
+                )}
+                {view === 4 && (manage || local) && teamButton}
+              </div>
+              {err && !modal && <p role="alert">{err}</p>}
+              {!local && !team && (
+                <button className="primary" onClick={() => popup("Workspace")}>
+                  Create workspace
+                </button>
+              )}
+              {(view === 0 || view === 3) && sprint && (
+                <div className="hero">
+                  <Scenery />
+                  <div className="relative">
+                    <div className="flex items-center gap-3">
+                      {sprintSelect}
+                      {plan && (
+                        <button
+                          className="editSprint"
+                          title="Edit sprint"
+                          onClick={() => popup("Edit sprint")}
+                        >
+                          <Settings2 />
+                        </button>
+                      )}
+                      <span className="dates">
+                        {fmt(sprint.starts)} – {fmt(sprint.ends)}
+                      </span>
+                    </div>
+                    <div className="progress">
+                      <div>
+                        {sprint.phase} {sprint.goal?.slice(0, 55)}
+                      </div>
+                      <div className="line">
+                        <b>
+                          {done} of {pool.length} tasks completed
+                        </b>
+                        <b>{pct}%</b>
+                      </div>
+                      <div className="track">
+                        <div style={{ width: pct + "%" }} />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+              {view === 3 && <Metrics tasks={tasks} cycles={cycles} />}
+              {view <= 2 && (
+                <>
+                  <div className="toolbar">
+                    <select
+                      aria-label="Sort"
+                      value={sort}
+                      onChange={(e) => order(e.target.value)}
+                    >
+                      <option>Newest</option>
+                      <option>Due date</option>
+                      <option>Priority</option>
+                    </select>
+                    <button
+                      aria-label="Calendar"
+                      onClick={() => cal(!calendar)}
+                    >
+                      <CalendarDays />
+                    </button>
+                    <div className="modes">
                       <button
-                        title="Remove member"
-                        onClick={() => {
-                          if (confirm("Remove this member?"))
-                            act(async () => {
-                              const { error } = await db
-                                .from("people")
-                                .delete()
-                                .eq("team", team)
-                                .eq("uid", p.uid);
-                              if (error) throw error;
-                              await refresh();
-                            });
-                        }}
+                        className={!list ? "on" : ""}
+                        onClick={() => (cal(false), toggle(false))}
                       >
-                        <Trash2 />
+                        <Columns3 />
+                        Board
                       </button>
-                    </>
+                      <button
+                        className={list ? "on" : ""}
+                        onClick={() => (cal(false), toggle(true))}
+                      >
+                        <List />
+                        List
+                      </button>
+                    </div>
+                    <div className="grow" />
+                    <div className="faces">
+                      {people.slice(0, 5).map((p) => (
+                        <button
+                          key={p.uid}
+                          className={member === p.uid ? "picked" : ""}
+                          onClick={() => who(member === p.uid ? "" : p.uid)}
+                        >
+                          {avatar(p.uid)}
+                        </button>
+                      ))}
+                      <button title="Team" onClick={() => nav(4)}>
+                        <Plus size={14} />
+                      </button>
+                    </div>
+                    <label className="search">
+                      <Search />
+                      <input
+                        placeholder="Search tasks"
+                        value={q}
+                        onChange={(e) => (turn(0), search(e.target.value))}
+                      />
+                    </label>
+                    <button
+                      className={
+                        "outline " + (filter || member ? "active" : "")
+                      }
+                      onClick={() => popup("Filters")}
+                    >
+                      <SlidersHorizontal />
+                      Filter
+                    </button>
+                  </div>
+                  {(q || member || filter) && (
+                    <button className="mb-3" onClick={reset}>
+                      {visible.length} results · Clear filters <X size={14} />
+                    </button>
+                  )}
+                  {calendar ? (
+                    <div className="panel">
+                      {!visible.length && <p>No scheduled tasks</p>}
+                      {Array.from(
+                        new Set(visible.map((t) => t.due || "Unscheduled")),
+                      )
+                        .sort()
+                        .map((d) => (
+                          <div key={d}>
+                            <h2>{d}</h2>
+                            {visible
+                              .filter((t) => (t.due || "Unscheduled") === d)
+                              .map(card)}
+                          </div>
+                        ))}
+                    </div>
+                  ) : list ? (
+                    <div className="rows">
+                      {visible.slice(page * 25, page * 25 + 25).map(card)}
+                      {(page > 0 || visible.length > 25) && (
+                        <div className="line">
+                          <button
+                            disabled={!page}
+                            onClick={() => turn(page - 1)}
+                          >
+                            Previous
+                          </button>
+                          {page + 1}
+                          <button
+                            disabled={(page + 1) * 25 >= visible.length}
+                            onClick={() => turn(page + 1)}
+                          >
+                            Next
+                          </button>
+                        </div>
+                      )}
+                      {!visible.length && <p>No matching tasks</p>}
+                    </div>
                   ) : (
-                    p.access
+                    <div className="lanes">
+                      {stages.map((s, i) => {
+                        const items = visible.filter((t) => t.stage === i),
+                          Dot = dots[i];
+                        return (
+                          <article
+                            key={s}
+                            onDragOver={(e) => e.preventDefault()}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              const t = drag.current;
+                              if (t && t.stage !== i)
+                                act(() => save({ ...t, stage: i }));
+                            }}
+                          >
+                            <div className="lane">
+                              <Dot color={colors[i]} />
+                              {s}
+                              <em>{items.length}</em>
+                              <div className="grow" />
+                              {write && (
+                                <button
+                                  aria-label={"Add to " + s}
+                                  onClick={() => task(undefined, i)}
+                                >
+                                  <Plus />
+                                </button>
+                              )}
+                            </div>
+                            {items.map(card)}
+                            {write && (
+                              <button
+                                className="add"
+                                onClick={() => task(undefined, i)}
+                              >
+                                <Plus />
+                                Add task
+                              </button>
+                            )}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+              {view === 3 && (
+                <div className="grid gap-5 md:grid-cols-2">
+                  {["Status", "Assignee", "Priority", "Category"].map(
+                    (title, i) => (
+                      <div className="panel" key={title}>
+                        <h2>{title}</h2>
+                        {[
+                          stages,
+                          [...people.map((p) => p.name), "Unassigned"],
+                          priorities,
+                          tags,
+                        ][i].map((label, j) => {
+                          const count = pool.filter(
+                            (t) =>
+                              [
+                                t.stage === j,
+                                t.person === (people[j]?.uid || null),
+                                t.priority === label,
+                                t.tag === label,
+                              ][i],
+                          ).length;
+                          return (
+                            <div className="my-4" key={j}>
+                              <div className="line">
+                                {label}
+                                <b>{count}</b>
+                              </div>
+                              <div className="track">
+                                <div
+                                  style={{
+                                    background: colors[j % 4],
+                                    width:
+                                      (100 * count) / (pool.length || 1) + "%",
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ),
                   )}
                 </div>
-              ))}
-              {owner && !local && (
-                <button
-                  className="outline mt-4"
-                  onClick={() => popup("Notifications")}
-                >
-                  <Settings2 />
-                  Notifications
-                </button>
               )}
-            </div>
-          )}
-          {view === 5 && (
-            <div className="panel">
-              {!events.length && <p>Task changes will appear here.</p>}
-              {events.map((e, i) => (
-                <div key={i} className="person">
-                  {e.body}
-                  <div className="grow" />
-                  <time>{new Date(e.at).toLocaleString()}</time>
+              {view === 4 && (
+                <div className="panel">
+                  <div className="line">
+                    <input
+                      placeholder="Find a teammate"
+                      value={names}
+                      onChange={(e) => find(e.target.value)}
+                    />
+                    {!local && team && (
+                      <button
+                        className="outline"
+                        onClick={() => popup("Profile")}
+                      >
+                        Profile
+                      </button>
+                    )}
+                  </div>
+                  {people
+                    .filter((p) =>
+                      p.name.toLowerCase().includes(names.toLowerCase()),
+                    )
+                    .map((p) => (
+                      <div className="person" key={p.uid}>
+                        {avatar(p.uid)}
+                        <div>
+                          {p.name}
+                          {!local && (
+                            <p>
+                              {p.seen &&
+                              tick - new Date(p.seen).getTime() < 75000
+                                ? "Online"
+                                : "Offline"}
+                            </p>
+                          )}
+                        </div>
+                        <div className="grow" />
+                        {manage &&
+                        !local &&
+                        p.uid !== me &&
+                        p.access !== "Owner" &&
+                        (owner || p.access !== "Admin") ? (
+                          <>
+                            <select
+                              aria-label={"Role for " + p.name}
+                              value={p.access}
+                              onChange={(e) =>
+                                act(async () => {
+                                  const { error } = await db
+                                    .from("people")
+                                    .update({ access: e.target.value })
+                                    .eq("team", team)
+                                    .eq("uid", p.uid);
+                                  if (error) throw error;
+                                  await refresh();
+                                })
+                              }
+                            >
+                              {owner && <option>Admin</option>}
+                              <option>Project Manager</option>
+                              <option>Developer</option>
+                              {p.access === "Editor" && <option>Editor</option>}
+                              <option>Viewer</option>
+                            </select>
+                            <button
+                              title="Remove member"
+                              onClick={() => {
+                                if (confirm("Remove this member?"))
+                                  act(async () => {
+                                    const { error } = await db
+                                      .from("people")
+                                      .delete()
+                                      .eq("team", team)
+                                      .eq("uid", p.uid);
+                                    if (error) throw error;
+                                    await refresh();
+                                  });
+                              }}
+                            >
+                              <Trash2 />
+                            </button>
+                          </>
+                        ) : (
+                          p.access
+                        )}
+                      </div>
+                    ))}
+                  {owner && !local && (
+                    <button
+                      className="outline mt-4"
+                      onClick={() => popup("Notifications")}
+                    >
+                      <Settings2 />
+                      Notifications
+                    </button>
+                  )}
                 </div>
-              ))}
-            </div>
-          )}
-          <div className="status">
-            <span className={"dot " + (live ? "green" : "")} />
-            {local
-              ? "Local demo"
-              : live
-                ? "Realtime connected"
-                : "Refreshing periodically"}
-          </div>
-        </section>
-      </main>
+              )}
+              {view === 5 && (
+                <div className="panel">
+                  {!events.length && <p>Task changes will appear here.</p>}
+                  {events.map((e, i) => (
+                    <div key={i} className="person">
+                      {e.body}
+                      <div className="grow" />
+                      <time>{new Date(e.at).toLocaleString()}</time>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="status">
+                <span className={"dot " + (live ? "green" : "")} />
+                {local
+                  ? "Local demo"
+                  : live
+                    ? "Realtime connected"
+                    : "Refreshing periodically"}
+              </div>
+            </section>
+          </main>
+        </>
+      )}
       {modal && (
         <div
           className="overlay"
@@ -918,7 +1209,15 @@ export default function Home() {
                 <X />
               </button>
             </div>
-            {modal === "Filters" ? (
+            {modal === "Notifications" ? (
+              <Notifications db={db} team={team} />
+            ) : modal === "Invitation created" ? (
+              <p>
+                The invitation is available in Workspaces for seven days.
+                Delivery depends on email settings. Check Notifications for
+                provider status.
+              </p>
+            ) : modal === "Filters" ? (
               <>
                 <label>
                   Priority
@@ -950,7 +1249,46 @@ export default function Home() {
               </>
             ) : (
               <>
-                {modal === "Sign in" ? (
+                {modal === "Forgot password" ? (
+                  <label>
+                    Account email
+                    <input required name="email" type="email" />
+                  </label>
+                ) : modal === "Reset password" ? (
+                  <label>
+                    New password
+                    <input
+                      required
+                      minLength={8}
+                      type="password"
+                      name="password"
+                      autoComplete="new-password"
+                    />
+                  </label>
+                ) : modal === "Profile" ? (
+                  <>
+                    <label>
+                      Your display name
+                      <input
+                        required
+                        name="name"
+                        maxLength={60}
+                        defaultValue={people.find((p) => p.uid === me)?.name}
+                      />
+                    </label>
+                    {manage && (
+                      <label>
+                        Workspace name
+                        <input
+                          name="org"
+                          required
+                          maxLength={70}
+                          defaultValue={name}
+                        />
+                      </label>
+                    )}
+                  </>
+                ) : modal === "Sign in" ? (
                   <>
                     <p>
                       Use a shared workspace to collaborate in real time. Demo
@@ -988,9 +1326,18 @@ export default function Home() {
                         ? "Already registered? Sign in"
                         : "New here? Create account"}
                     </button>
+                    {!signup && (
+                      <button
+                        type="button"
+                        onClick={() => popup("Forgot password")}
+                      >
+                        Forgot password?
+                      </button>
+                    )}
                   </>
                 ) : modal === "Workspace" ? (
                   <>
+                    <Invites db={db} onJoin={switching} />
                     {teams.map((t) => (
                       <button
                         type="button"
@@ -1009,9 +1356,9 @@ export default function Home() {
                 ) : modal === "Add teammate" ? (
                   <>
                     <p>
-                      Enter the email of a teammate with a confirmed Sprintlane
-                      account. Editors can manage tasks and create sprints.
-                      Viewers have read-only access.
+                      Invitees can accept under Workspaces after verifying their
+                      account. Email is optional and requires enabled Resend
+                      alerts.
                     </p>
                     <label>
                       Email
@@ -1021,27 +1368,24 @@ export default function Home() {
                       Role
                       <select name="access">
                         <option>Viewer</option>
-                        <option>Editor</option>
+                        {owner && <option>Admin</option>}
+                        <option>Project Manager</option>
+                        <option>Developer</option>
                       </select>
                     </label>
                   </>
-                ) : modal === "Notifications" ? (
-                  <>
-                    <p>
-                      Send task updates to a Slack channel. Save an empty field
-                      to disconnect. Email alerts require server-side Resend
-                      configuration.
-                    </p>
-                    <label>
-                      Slack incoming webhook
-                      <input name="url" type="password" autoComplete="off" />
-                    </label>
-                  </>
-                ) : modal === "New sprint" ? (
+                ) : modal === "New sprint" || modal === "Edit sprint" ? (
                   <>
                     <label>
                       Sprint name
-                      <input name="name" required maxLength={80} />
+                      <input
+                        name="name"
+                        defaultValue={
+                          modal === "Edit sprint" ? sprint?.name : ""
+                        }
+                        required
+                        maxLength={80}
+                      />
                     </label>
                     <label>
                       Starts
@@ -1049,7 +1393,9 @@ export default function Home() {
                         required
                         type="date"
                         name="starts"
-                        defaultValue={date()}
+                        defaultValue={
+                          modal === "Edit sprint" ? sprint.starts : date()
+                        }
                       />
                     </label>
                     <label>
@@ -1058,9 +1404,44 @@ export default function Home() {
                         required
                         type="date"
                         name="ends"
-                        defaultValue={date(13)}
+                        defaultValue={
+                          modal === "Edit sprint" ? sprint.ends : date(13)
+                        }
                       />
                     </label>
+                    <label>
+                      Goal
+                      <input
+                        name="goal"
+                        maxLength={500}
+                        defaultValue={
+                          modal === "Edit sprint" ? sprint.goal : ""
+                        }
+                      />
+                    </label>
+                    <label>
+                      Phase
+                      <select
+                        name="phase"
+                        defaultValue={
+                          modal === "Edit sprint" ? sprint.phase : "Planned"
+                        }
+                      >
+                        <option>Planned</option>
+                        <option>Active</option>
+                        <option>Completed</option>
+                      </select>
+                    </label>
+                    {modal === "Edit sprint" && (
+                      <label>
+                        Retrospective
+                        <textarea
+                          name="retro"
+                          maxLength={2000}
+                          defaultValue={sprint.retro}
+                        />
+                      </label>
+                    )}
                   </>
                 ) : (
                   draft && (
@@ -1144,8 +1525,46 @@ export default function Home() {
                           </select>
                         </label>
                       </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <label>
+                          Start date
+                          <input
+                            type="date"
+                            name="starts"
+                            defaultValue={draft.starts || ""}
+                          />
+                        </label>
+                        <label>
+                          Estimated hours
+                          <input
+                            name="hours"
+                            type="number"
+                            min={0}
+                            max={10000}
+                            step=".25"
+                            defaultValue={draft.hours ?? ""}
+                          />
+                        </label>
+                      </div>
+                      {draft.created && (
+                        <p>
+                          Reported by{" "}
+                          {people.find((p) => p.uid === draft.reporter)?.name ||
+                            "Former member"}{" "}
+                          · {new Date(draft.created).toLocaleDateString()}
+                        </p>
+                      )}
                     </fieldset>
                   )
+                )}
+                {modal === "Task details" && draft?.id && !local && (
+                  <Discussion
+                    team={team}
+                    db={db}
+                    id={draft.id}
+                    people={people}
+                    write={write}
+                  />
                 )}
                 {err && <p role="alert">{err}</p>}
                 <div className="line">
@@ -1171,13 +1590,17 @@ export default function Home() {
                           ? signup
                             ? "Create account"
                             : "Sign in"
-                          : modal === "Workspace"
-                            ? "Create workspace"
-                            : modal === "New sprint"
-                              ? "Create sprint"
-                              : modal === "New task"
-                                ? "Create task"
-                                : "Save changes"}
+                          : modal === "Forgot password"
+                            ? "Send reset link"
+                            : modal === "Add teammate"
+                              ? "Create invitation"
+                              : modal === "Workspace"
+                                ? "Create workspace"
+                                : modal === "New sprint"
+                                  ? "Create sprint"
+                                  : modal === "New task"
+                                    ? "Create task"
+                                    : "Save changes"}
                     </button>
                   )}
                 </div>

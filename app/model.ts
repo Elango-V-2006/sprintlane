@@ -1,5 +1,18 @@
-export type Cycle = { id: string; name: string; starts: string; ends: string };
-export type Person = { uid: string; name: string; access: string };
+export type Cycle = {
+  id: string;
+  name: string;
+  starts: string;
+  ends: string;
+  goal?: string;
+  retro?: string;
+  phase?: string;
+};
+export type Person = {
+  seen?: string;
+  uid: string;
+  name: string;
+  access: string;
+};
 export type Task = {
   id: string;
   num: number;
@@ -12,6 +25,11 @@ export type Task = {
   person: string | null;
   cycle: string | null;
   rev: number;
+  hours?: number | null;
+  starts?: string | null;
+  created?: string;
+  updated?: string;
+  reporter?: string;
 };
 export type Board = {
   cycles: Cycle[];
@@ -22,7 +40,7 @@ export type Board = {
 export const empty: Board = { cycles: [], people: [], tasks: [], events: [] };
 export const stages = ["To do", "In progress", "In review", "Done"],
   tags = ["Design", "Engineering", "Research", "Marketing", "Product", "Bug"],
-  priorities = ["High", "Medium", "Low"];
+  priorities = ["High", "Medium", "Low", "Critical"];
 export const date = (n = 0) => {
   let d = new Date();
   d.setDate(d.getDate() + n);

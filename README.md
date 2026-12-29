@@ -1,57 +1,82 @@
-# Sprintlane
+# SprintLane
 
-[**Open the live sprint board ↗**](https://sprintlane-elango.vercel.app)
+[Open SprintLane](https://sprintlane-elango.vercel.app) · [Integration setup](#notification-setup) · [Verification](#verification)
 
-Plan a sprint, assign work and see what is waiting for review. Built by **Elango** with Next.js, TypeScript, Tailwind CSS, Supabase and Vercel.
+A shared sprint workspace by **Elango V**. Plan a sprint, assign work, discuss decisions on the task, and review progress from one board.
 
-## Try it in a minute
+![SprintLane landing page](docs/home.jpg)
 
-1. Open the demo and drag **Design onboarding flow** to **Done**. On a phone, open the task and change its status.
-2. Check the completion bar, then open **Analytics** for task counts by status, assignee, priority and category.
-3. Create a sprint with the plus button beside **Sprints**. Open a backlog task and select the new sprint.
+## First steps
 
-Demo edits stay in local storage. For shared work, register and confirm your email, sign in and create a workspace. Each teammate must first register and confirm their email. The workspace owner can then use **Team → Add teammate**.
+Choose **Try the board** for a browser-local sandbox, separate from shared data. The landing preview is illustrative. For real work, sign in with a confirmed email, create a workspace, and open Team. Team invitations expire after seven days. The recipient must sign in with the invited address, then select the workspace switcher and accept the invitation. In-app invitations work independently of email.
 
-## Permissions
+![Board in dark mode with sample data](docs/board.jpg)
 
-| Capability | Owner | Editor | Viewer |
-| --- | --- | --- | --- |
-| Read board, activity and reports | Yes | Yes | Yes |
-| Create sprints and manage tasks | Yes | Yes | — |
-| Manage members and Slack integration | Yes | — | — |
+## Architecture
 
-## How updates work
+Next.js App Router, TypeScript and Tailwind render the public landing page and authenticated workspace. Supabase Auth manages persisted sessions and automatic refresh. The client uses a publishable key. PostgreSQL policies and authorized functions control workspace access. The app uses bearer tokens for database requests. It has no custom cookie-based API or privileged browser client.
 
-The browser uses a Supabase publishable key and the signed-in user's session. PostgreSQL row-level policies check team membership. Composite foreign keys keep sprint and assignee references within each team. Updates include the task revision so a stale editor gets a conflict message.
+| Capability | Roles |
+| --- | --- |
+| Read workspace and reports | All members including Viewer |
+| Manage tasks and comments | Developer and higher |
+| Plan and update sprints | Project Manager, Admin and Owner |
+| Manage non-admin members and rename workspace | Admin and Owner |
+| Manage admins and integrations | Owner |
 
-A database trigger writes a team activity event for each task mutation. Realtime subscriptions to events, sprints and memberships refresh the board. A periodic refresh recovers missed changes. The dashboard computes counts from the selected sprint. The activity view shows the latest 60 changes. The current app targets small teams and reads one API page per table.
+Existing Editor memberships retain task and sprint access. The database stores workspaces in teams, members in people, sprints in cycles and activity in events. Composite foreign keys keep tasks, comments and assignees within their workspace. The app uses revision checks on edits. Database triggers write events within the mutation transaction. Authorized Realtime subscribers reload affected data with periodic refresh as a fallback. Presence is an approximate indicator based on a 30-second visible-tab heartbeat and 75-second cutoff.
 
-## Local setup
+## Install and deploy
 
-Use Node.js 24 and a fresh Supabase project. Run [the migration](supabase/migrations/001_board.sql) once in the SQL editor. Under Authentication → URL Configuration, set the Site URL to your deployment origin or http://localhost:3000 for local testing. Configure SMTP for public confirmation emails.
-
-Create an untracked `.env.local` file with your own values.
+1. Use Node.js 24. Run npm ci.
+2. For a fresh Supabase database, apply the numbered files in supabase/migrations in ascending order, once each. Use Supabase with Vault, pg_net, pg_cron and Realtime. For upgrades, apply only missing migrations. Never run test fixtures as migrations.
+3. Create an untracked .env.local with these public settings. The production URL below belongs to this deployment. Use your own URL for a fork or omit the last variable for localhost.
 
 ```dotenv
 NEXT_PUBLIC_SUPABASE_URL=https://YOUR_PROJECT.supabase.co
 NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=YOUR_PUBLISHABLE_KEY
+NEXT_PUBLIC_SITE_URL=https://sprintlane-elango.vercel.app
 ```
 
-```sh
-npm ci
-npm run dev
-```
+4. Run npm run dev. In Supabase Authentication → URL Configuration, set the production Site URL and exact allowed redirect to https://sprintlane-elango.vercel.app/ and enable Confirm email under the email provider. Use a separate development project for localhost. Test both verification and recovery links.
+5. Configure the same three public variables in Vercel Production. Select Next.js, run the build checks, then deploy. This release uses a direct Vercel deployment. Automatic Git deployments require a separate repository connection.
 
-Run `npm run build` for the production and TypeScript checks. Deploy as a Next.js app on Vercel with the same two environment variables. Keep service credentials out of client code.
+## Notification setup
 
-## Notifications
+The database worker handles outbound requests. Vercel does not need a service role, webhook, SMTP password or Resend API key.
 
-Activity works without external services. For optional external delivery, use an authorized destination.
+| Place | Setting |
+| --- | --- |
+| [Resend Domains](https://resend.com/domains) | Verify DNS for a domain you control. A Gmail address alone cannot verify gmail.com. |
+| [Resend API Keys](https://resend.com/api-keys) | Create separate sending-only keys for transactional messages and Auth. Use the narrowest domain scope available. |
+| Supabase Vault | Create sprintlane_resend with the transactional key and sprintlane_from with the verified sender address. The onboarding@resend.dev sender only supports testing to your Resend account email. |
+| Supabase Authentication → Emails → SMTP Settings | Enable custom SMTP after verification. Use smtp.resend.com, port 465, username resend, the separate API key as password, SprintLane as sender name and the verified address. Keep email tracking off for auth links. |
+| [Slack Apps](https://api.slack.com/apps) | Create an app in your workspace, enable Incoming Webhooks and select Add New Webhook to Workspace. Choose a private test channel and authorize it. |
+| SprintLane → Team → Notifications | As owner, paste the webhook into the masked field and save it. The webhook is stored in a private database schema. Replacing it disables automatic Slack delivery until explicitly enabled again. |
 
-- **Slack** — An owner can enter a Slack incoming webhook under **Team → Notifications**. Clear the field and save to disconnect. Task titles, actor names and status go to that channel.
-- **Email** — Store a Resend API key as `sprintlane_resend` and a verified sender address as `sprintlane_from` in Supabase Vault. This enables project-wide task emails to confirmed assignees when someone else changes their tasks. Use a separate SMTP configuration for Auth.
-- Delivery uses asynchronous pg_net requests. Monitor provider logs for failures. No automatic retry is configured.
+Never paste secrets into issues, commits, public environment variables or screenshots. Rotate exposed credentials. Adjust Auth email limits and configure provider-side abuse controls before public rollout.
+
+### Delivery semantics
+
+Tests are owner-only, limited to one per minute per owner and channel, and contain no task content. Test email targets the owner's confirmed address. Start with automatic alerts off. Check **Recent deliveries** after two minutes, then verify the actual inbox, Resend delivery events and Slack channel. HTTP acceptance alone does not establish receipt.
+
+Enabling alerts shares task titles, identifiers and status with the selected channel or relevant assignee. Email skips the actor. Sprint changes can email the whole team. Invitation email requires enabled email alerts at invitation time. Account confirmation can queue welcome mail when Vault is configured. Auth verification and password recovery run independently through Supabase SMTP. Workspace invitation emails use the Resend API.
+
+The private outbox worker runs every minute and sends up to 25 queued requests. It records HTTP outcomes, retries transient failures up to three total attempts and uses a stable Resend idempotency key. An unresolved Slack request can have unknown delivery status. Check the channel before sending again. Daily due alerts run at 03:30 UTC. Review cron job history for worker failures. Workspace logs exclude payloads, keys and recipient addresses. Welcome and Auth provider logs are separate.
 
 ## Verification
 
-Run [the transactional SQL test](supabase/test.sql) in a test project's SQL editor after migration. It checks tenant isolation, viewer restrictions, editor writes and revision changes, then rolls back. For end-to-end testing, open two signed-in browser profiles on the same sprint, move a task in one and check the other. Then edit the same card in both and verify that the second save prompts for a refresh.
+```sh
+npm run lint
+npm run typecheck
+npm test
+npm run build
+```
+
+Run supabase/test.sql on an isolated Supabase test project. It creates temporary fixtures in a transaction and rolls back. It checks role permissions, workspace isolation, comments, task revisions and retry classifications. The CI workflow uses build-only environment placeholders and does not send messages.
+
+For multi-session checks, sign in with two separate browser profiles, accept an invitation and verify changes to a sprint, task and comment. Edit the same version of a task in both windows and confirm a stale save is rejected. Check that the second user cannot access owner settings.
+
+## Current scope
+
+Designed for small teams. The board reads one Supabase API page per table, with client-side list pages. Reports cover loaded rows and the activity view shows the latest 60 events. The calendar groups tasks by due date. Separate projects, attachments, dependencies, self-service account deletion, historical burndown and billing are outside this release. Production email and Slack delivery require real credentials and destination checks.

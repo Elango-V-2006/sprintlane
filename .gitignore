@@ -5,3 +5,9 @@ node_modules
 *.tsbuildinfo
 next-env.d.ts
 .codex
+
+.qa
+.*log
+upload
+.upgrade.py
+.types

@@ -12,6 +12,14 @@ Choose **Try the board** for a browser-local sandbox, separate from shared data.
 
 ![Board in dark mode with sample data](docs/board.jpg)
 
+## Explore the implementation
+
+| Question | Code | Verification |
+| --- | --- | --- |
+| How does the board represent work? | [Task and sprint model](./app/model.ts) | [Model tests](./tests/model.test.mjs) |
+| Where are workspace rules enforced? | [Database migrations](./supabase/migrations) | [Database checks](./supabase/test.sql) |
+| How are integrations handled? | [Server route](./app/api/integrations/route.ts) | [Transport checks](./supabase/transport_test.sql) |
+
 ## Architecture
 
 Next.js App Router, TypeScript and Tailwind render the public landing page and authenticated workspace. Supabase Auth manages persisted sessions and automatic refresh. The client uses a publishable key. PostgreSQL policies and authorized functions control workspace access. The app uses bearer tokens for database requests. It has no custom cookie-based API or privileged browser client.
